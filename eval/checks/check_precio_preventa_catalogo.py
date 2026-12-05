@@ -76,13 +76,20 @@ check('obtener_precio en Blizka: unitario con el 35 %', '779' in solo_precio(s) 
 for tool, args in [('buscar_referencias_mensaje', {'mensaje': 'colchon indigo 140x190'}),
                    ('buscar_producto', {'referencia': 'colchon indigo'})]:
     s = correr(BLIZKA, False, tool, args)
-    check(f'{tool} en Blizka muestra el precio de preventa', '779' in s and '1.199.900' not in s
-          and '1,199,900' not in s, s)
+    check(f'{tool} en Blizka muestra el precio de preventa como PRECIO_x1',
+          '779' in s.split('PRECIO_x1:')[1].split('|')[0], s)
 s = correr(BLIZKA, False, 'obtener_cotizacion', {'order_id': 501})
 linea = next((ln for ln in s.splitlines() if ln.strip().startswith('•')), s)
 check('obtener_cotizacion en Blizka: la línea muestra el unitario con descuento', '779' in linea and '199' not in linea, s)
 s = correr(BLIZKA, False, 'buscar_producto', {'referencia': 'colchon indigo'})
 check('buscar_producto en Blizka usa el nombre, no el código corto', 'Índigo' in s and 'BLZ-IND' not in s, s)
+for tool, args in [('buscar_referencias_mensaje', {'mensaje': 'colchon indigo 140x190'}),
+                   ('buscar_producto', {'referencia': 'colchon indigo'})]:
+    s = correr(BLIZKA, False, tool, args)
+    check(f'{tool} en Blizka da también el precio de lista y el descuento',
+          'PRECIO_LISTA:' in s and '199' in s and 'DESCUENTO:35%' in s and 'muéstrale los dos' in s, s)
+    s = correr({}, True, tool, args)
+    check(f'{tool} en bot sin restricción: sin precio de lista', 'PRECIO_LISTA' not in s, s)
 s = correr({'bot_website_id': 1}, True, 'obtener_precio', precio)
 check('catálogo con términos (Megatoner): sin cambio', '199' in solo_precio(s) and 'antes' not in s, s)
 s = correr({}, True, 'obtener_precio', precio)

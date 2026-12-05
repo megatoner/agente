@@ -1023,6 +1023,19 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         return ok
 
     _precio_cliente_cache = {}
+    _precio_lista_cache = {}  # {product_id: (precio de lista, % de descuento)}, solo si hay descuento
+
+    def _txt_lista(product_id):
+        """Precio normal y descuento de un producto en promoción, para mostrar los dos al cliente."""
+        if product_id not in _precio_lista_cache:
+            return ""
+        lleno, dcto = _precio_lista_cache[product_id]
+        return f" | PRECIO_LISTA:{_fmt_currency(lleno)} | DESCUENTO:{dcto:.0f}%"
+
+    _REGLA_PRECIO_LISTA = (
+        "PRECIO_x1 es el que se cobra; PRECIO_LISTA es el precio normal. Si el cliente pregunta por precios "
+        "o promociones, muéstrale los dos y el porcentaje de descuento."
+    )
 
     def _precio_neto(linea):
         """Precio unitario que de verdad se cobra, desde una línea de pedido.
@@ -1064,6 +1077,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             odoo.execute_kw("sale.order", "unlink", [[order_id]])
             if lines:
                 _precio = _precio_neto(lines[0])
+                _lleno = float(lines[0].get("price_unit") or 0)
+                if _precio < _lleno:
+                    _precio_lista_cache[product_id] = (_lleno, float(lines[0].get("discount") or 0))
                 _precio_cliente_cache[_ck] = _precio
                 return _precio
         except Exception as e:
@@ -2329,8 +2345,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 if v["stock"] > 0 or _sin_stock_ok:
                     existencias = f"Stock:{v['stock']:.0f}" if v["stock"] > 0 else "SOBRE PEDIDO"
                     lines.append(
-                        f"      • ID:{v['id']} | {med}PRECIO_x1:{_fmt_currency(v['precio'])} "
-                        f"| {existencias}"
+                        f"      • ID:{v['id']} | {med}PRECIO_x1:{_fmt_currency(v['precio'])}"
+                        f"{_txt_lista(v['id'])} | {existencias}"
                     )
                 else:
                     lines.append(f"      • ID:{v['id']} | {med}❌ AGOTADO (no cotizar)")
@@ -2345,6 +2361,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         lines.append("5. No inventes medidas, materiales ni garantías: solo lo que digan la ficha o las FAQs.")
         if any("SOBRE PEDIDO" in ln for ln in lines):
             lines.append("6. " + _REGLA_SOBRE_PEDIDO)
+        if any("PRECIO_LISTA" in ln for ln in lines):
+            lines.append("7. " + _REGLA_PRECIO_LISTA)
         return "\n".join(lines)
 
     _NUM_PALABRAS = {"un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
@@ -2425,12 +2443,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                     lines.append(
                         f"PRODUCT_ID:{v['id']} | {nombre} | Qty:{q} | {estado} | "
                         + (f"Stock:{v['stock']:.0f}" if v["stock"] > 0 or not _sin_stock_ok else "SOBRE PEDIDO")
-                        + f" | PRECIO_x1:{_fmt_currency(v['precio'])}"
+                        + f" | PRECIO_x1:{_fmt_currency(v['precio'])}{_txt_lista(v['id'])}"
                     )
             if qty is None:
                 lines.append(f"(No se detectó cantidad para '{seg}': asume 1 solo si el cliente "
                              "no la dijo en ningún mensaje; si no, pregúntala.)")
         lines.append("Cada medida tiene su propio ID y precio: cotiza SOLO la que el cliente eligió.")
+        if any("PRECIO_LISTA" in ln for ln in lines):
+            lines.append(_REGLA_PRECIO_LISTA)
         if any("SOBRE PEDIDO" in ln for ln in lines):
             lines.append(_REGLA_SOBRE_PEDIDO)
         return "\n".join(lines)

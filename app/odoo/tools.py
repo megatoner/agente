@@ -1024,6 +1024,18 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
 
     _precio_cliente_cache = {}
 
+    def _precio_neto(linea):
+        """Precio unitario que de verdad se cobra, desde una línea de pedido.
+
+        En el catálogo simple (Blizka) la preventa es una regla en PORCENTAJE: Odoo deja el precio
+        lleno en price_unit y el descuento aparte, y se le informaba al cliente el precio sin el 35 %
+        que la web sí aplica (2026-12-04). Fuera de ese catálogo no cambia nada.
+        """
+        precio = float(linea.get("price_unit") or 0)
+        if _bot_restringido and _catalogo_simple():
+            precio *= 1 - float(linea.get("discount") or 0) / 100.0
+        return precio
+
     def _get_product_price_for_client(product_id, partner_id):
         """Precio unitario a qty=1 con la pricelist del bot (default_pricelist_id). Retorna float o None."""
         if not partner_id:
@@ -1048,10 +1060,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 "product_id": product_id,
                 "product_uom_qty": 1.0,
             })
-            lines = odoo.read("sale.order.line", [line_id], ["price_unit"])
+            lines = odoo.read("sale.order.line", [line_id], ["price_unit", "discount"])
             odoo.execute_kw("sale.order", "unlink", [[order_id]])
             if lines:
-                _precio = float(lines[0].get("price_unit") or 0)
+                _precio = _precio_neto(lines[0])
                 _precio_cliente_cache[_ck] = _precio
                 return _precio
         except Exception as e:
@@ -3408,6 +3420,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             discount = li.get("discount", 0)
             prod_name = (li.get("product_id") or [None, str(product_id)])[1]
             desc_txt = f" (descuento {discount:.0f}%)" if discount else ""
+            neto = _precio_neto(li)
+            if neto != float(price):  # catálogo simple: el unitario ya con el descuento
+                desc_txt = f" (ya con {discount:.0f}% de descuento; antes {_fmt_currency(price)})"
+                price = neto
             # price <= 0 no es un precio real (regla de pricelist rota/faltante o
             # producto sin costo cargado) — nunca debe llegar al cliente como si lo
             # fuera. Detección nueva: antes no había ningún chequeo acá, así que un
@@ -3670,14 +3686,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         lines_text = ""
         if o.get("order_line"):
             lines = odoo.read("sale.order.line", o["order_line"],
-                              ["product_id","product_uom_qty","price_unit","price_subtotal"])
+                              ["product_id","product_uom_qty","price_unit","price_subtotal","discount"])
             prod_ids = [l["product_id"][0] for l in lines if l.get("product_id")]
             prod_names = {}
             if prod_ids:
                 pp = odoo.read("product.product", prod_ids, ["jpc_pos_name", "name", "default_code"])
                 prod_names = {p["id"]: (p.get("jpc_pos_name") or p.get("name") or p.get("default_code")) for p in pp}
             items = [f"  • {prod_names.get(l['product_id'][0], _m2o(l.get('product_id')))} "
-                     f"{_fmt_currency(l.get('price_unit',0))} × {l.get('product_uom_qty',0):.0f} = "
+                     f"{_fmt_currency(_precio_neto(l))} × {l.get('product_uom_qty',0):.0f} = "
                      f"{_fmt_currency(l.get('price_subtotal',0))}" for l in lines]
             lines_text = "\nProductos:\n" + "\n".join(items)
         return (f"Cotización: {o.get('name')}\nCliente: {_m2o(o.get('partner_id'))}\n"

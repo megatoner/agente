@@ -581,6 +581,58 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             partes.append("NO escales por esto — ya quedó resuelto informando al cliente.")
         return "\n".join(partes)
 
+    # ── Seguridad: el cliente es SIEMPRE el del chat (auditoría H-08/H-10, 2026-12-04) ──
+    # Muchas tools reciben partner_id / order_id / invoice_id / picking_id que escribe el modelo.
+    # Antes casi ninguna comprobaba que fueran del cliente del chat: bastaba otro número —por error
+    # o porque el cliente lo pedía— para listar facturas, deuda o pedidos de otra empresa, o para
+    # recibir su factura o un enlace de pago con token de acceso. En una conversación de WhatsApp
+    # (hay channel_id) la decisión la toma Odoo con `discuss.channel.jwb_ids_del_cliente`: su
+    # empresa, más lo que nosotros pusimos en ese chat (carrito, plantillas enviadas a ese número).
+    # Sin channel_id (asistente interno de ventas, MIA Call) no cambia nada.
+    _MODO_CLIENTE = bool(ch_id)
+    _NO_ES_DEL_CLIENTE = (
+        "❌ Ese documento no pertenece al cliente de este chat: no se consultó ni se envió nada. "
+        "Nunca compartas datos de otros clientes. Si el cliente asegura que es suyo, pídele el "
+        "número exacto (factura o pedido) o escala a un asesor."
+    )
+    _SIN_CLIENTE = (
+        "❌ No tengo identificado al cliente de este chat, así que no puedo consultar sus datos. "
+        "Pídele su NIT o cédula (completar_datos_facturacion) o escala a un asesor."
+    )
+
+    def _ids_del_cliente(modelo, ids):
+        """De `ids`, los que el cliente del chat puede ver. Sin chat: todos (sin cambios).
+        Ante un error responde [] (falla cerrado: un «sí» equivocado entrega datos ajenos)."""
+        ids = [int(i) for i in (ids or []) if i]
+        if not _MODO_CLIENTE:
+            return ids
+        if not ids:
+            return []
+        try:
+            return odoo.execute_kw("discuss.channel", "jwb_ids_del_cliente", [[ch_id], modelo, ids]) or []
+        except Exception as e:
+            logger.error("SEGURIDAD jwb_ids_del_cliente canal=%s %s %s: %s — se niega", ch_id, modelo, ids, e)
+            return []
+
+    _TODOS_LOS_ESTADOS = ("draft", "sent", "sale", "done", "cancel")
+
+    def _es_doc_del_cliente(modelo, doc_id):
+        return bool(_ids_del_cliente(modelo, [doc_id]))
+
+    def _cliente_del_chat(pid=None):
+        """partner_id que puede usar la tool. En un chat: el pedido si es del cliente (su empresa, un
+        contacto suyo o la empresa de un pedido que le enviamos); si no, el del chat. 0 = no hay
+        cliente identificado (la tool debe negarse a mostrar datos privados)."""
+        pid = int(pid or 0)
+        if not _MODO_CLIENTE:
+            return pid
+        if pid and pid != _partner_id:
+            if _es_doc_del_cliente("res.partner", pid):
+                return pid
+            logger.warning("SEGURIDAD: el modelo pidió partner_id=%s y el cliente del chat=%s es otro — "
+                           "se usa el del chat (canal=%s)", pid, _partner_id, ch_id)
+        return _partner_id
+
     def _es_del_cliente(order_partner):
         """True si order_partner (m2o de sale.order.partner_id) es el cliente actual,
         su empresa, o un contacto de ella."""
@@ -614,11 +666,15 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             [("id", "=", order_id), ("state", "in", list(estados))],
             ["id", "name", "partner_id"], limit=1,
         )
-        if recs and _es_del_cliente(recs[0].get("partner_id")):
+        if recs and (_es_doc_del_cliente("sale.order", order_id) if _MODO_CLIENTE
+                     else _es_del_cliente(recs[0].get("partner_id"))):
             return order_id, recs[0]
 
         if not _partner_id:
-            # Sin cliente en contexto no hay forma segura de validar — usar tal cual.
+            # Sin cliente en contexto no hay forma segura de validar: fuera de un chat se usa tal
+            # cual (asistente interno); en un chat se niega (lo del carrito ya pasó arriba).
+            if _MODO_CLIENTE:
+                return None, None
             return (order_id, recs[0]) if recs else (None, None)
 
         alt = odoo.search_read(
@@ -1199,6 +1255,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         partners = odoo.search_read(
             "res.partner", domain,
             ["id","name","vat","phone","email","city","credit","debit"], limit)
+        if _MODO_CLIENTE and partners:
+            # Seguridad: desde un chat solo se ve al propio cliente (su empresa y contactos), nunca
+            # el NIT, teléfono o deuda de otra empresa.
+            _ok = set(_ids_del_cliente("res.partner", [p["id"] for p in partners]))
+            partners = [p for p in partners if p["id"] in _ok]
         if not partners:
             return "No se encontraron clientes con ese criterio."
         lines = []
@@ -1224,6 +1285,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def obtener_perfil_cliente(client_id: int) -> str:
         """Obtener perfil completo de un cliente: datos, saldo, deuda."""
+        client_id = _cliente_del_chat(client_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not client_id:
+            return _SIN_CLIENTE
         recs = odoo.read("res.partner", [client_id],
                          ["name","vat","phone","email","city","street",
                           "credit","debit","customer_rank"])
@@ -3288,6 +3352,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         USAR SIEMPRE antes de informar un precio al cliente.
         Aplica la pricelist real del cliente en Odoo (descuentos, condiciones especiales).
         """
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         if not _producto_permitido(product_id):
             return (
                 f"❌ El producto {product_id} no pertenece al catálogo de este bot. "
@@ -3380,6 +3447,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         debes usar en agregar_linea_cotizacion y generar_link_cotizacion — no confundir
         con invoice_id.
         """
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         # Usar la empresa (commercial_partner_id) en lugar del contacto individual
         effective_partner_id = _commercial_id(partner_id) or partner_id
         vals = {
@@ -3569,6 +3639,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def obtener_cotizacion(order_id: int) -> str:
         """Obtener detalles de una cotización: cliente, estado, líneas, subtotal, IVA y total."""
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         recs = odoo.read("sale.order", [order_id],
                          ["name","partner_id","state","amount_untaxed","amount_tax",
                           "amount_total","date_order","order_line"])
@@ -3655,6 +3729,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         NUNCA construyas ni inventes el link — siempre llama esta herramienta.
         Envía al cliente el texto completo que retorna esta herramienta sin modificarlo.
         """
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         # Garantizar que el access_token exista antes de leerlo
         try:
             odoo.execute_kw("sale.order", "_portal_ensure_token", [[order_id]])
@@ -3687,6 +3765,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         """Listar las facturas de un cliente. Si el cliente pide una factura por número
         (ej: POS3247), pasa nombre='POS3247' para filtrar. Incluye ID interno para usar
         con enviar_factura_whatsapp o enviar_factura_pdf_whatsapp."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         domain = [
             ("partner_id", "child_of", _commercial_id(partner_id) or partner_id),
             ("move_type", "in", ["out_invoice", "out_receipt"]),
@@ -3718,6 +3799,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     def obtener_factura(invoice_id: int) -> str:
         """Obtener detalles de una factura. SOLO usar con IDs obtenidos de listar_facturas
         para el partner del cliente actual — nunca con IDs inventados o de sesiones anteriores."""
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         if not _partner_id:
             return "Error: no hay partner_id del cliente en el contexto."
         recs = odoo.read("account.move", [invoice_id],
@@ -3748,6 +3831,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         para el cliente actual. NUNCA usar IDs de sesiones anteriores ni inventados.
         NO usar cuando el cliente pide 'copia de factura' — usar enviar_factura_pdf_whatsapp.
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         if not _partner_id:
             return "Error: no hay partner_id del cliente en el contexto."
         recs = odoo.read("account.move", [invoice_id],
@@ -3782,6 +3867,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         cuando corresponde — es un cálculo exacto por fecha, NO la recalcules ni la
         infieras tú (ej. asumiendo que solo la más antigua está vencida): repite
         tal cual qué facturas están marcadas."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         from datetime import date as _date
 
         invs = odoo.search_read(
@@ -3825,6 +3913,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         Si el cliente quiere pagar una COTIZACION usa generar_link_cotizacion(order_id=...).
         Si confundes order_id con invoice_id enviaras el link de otro cliente.
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             odoo.execute_kw("account.move", "_portal_ensure_token", [[invoice_id]])
         except Exception:
@@ -3850,6 +3940,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         Si el cliente quiere pagar una COTIZACION usa generar_link_cotizacion(order_id=...).
         Si confundes order_id con invoice_id enviaras datos de otro cliente.
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             odoo.execute_kw("account.move", "_portal_ensure_token", [[invoice_id]])
         except Exception:
@@ -3873,6 +3965,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         confirma la orden automáticamente; el bot NO confirma ni factura.
         NUNCA uses confirmar_cotizacion_y_link_pago.
         """
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         _completo, _faltan = _estado_datos_facturacion()
         if not _completo:
             return (
@@ -3931,6 +4027,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         USAR cuando el cliente acepta pagar. Confirma la orden → crea factura → retorna link.
         NUNCA uses generar_link_pago ni enviar_link_pago_whatsapp para cotizaciones — usa esta.
         """
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         _completo, _faltan = _estado_datos_facturacion()
         if not _completo:
             return (
@@ -4036,6 +4136,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         ("lo de siempre", "el pedido habitual", "lo que compramos cada mes") para deducir
         qué necesita sin pedirle la referencia.
         """
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         import datetime as _dt
         estado_filter = {
             "draft": ["draft"],
@@ -4370,6 +4473,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         """Consultar el estado de entrega de un pedido: estado del pedido, de cada envío,
         y si está en ruta la posición y franja horaria aproximada. Si ya se entregó informa
         la hora real y si quedó firma de recibido."""
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         recs = odoo.read("sale.order", [order_id], ["name","state","picking_ids"])
         if not recs:
             return f"Pedido {order_id} no encontrado."
@@ -4388,6 +4495,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         entrega o dice que no recibió el pedido. Si no hay firma capturada, díselo — no la
         inventes.
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('stock.picking', picking_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         if not ch_id:
             return "Sin canal de WhatsApp activo — no se puede enviar la firma."
         try:
@@ -4404,6 +4513,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def consultar_pedidos_cliente(partner_id: int, limit: int = 5) -> str:
         """Consultar pedidos recientes del cliente con estado de pedido y estado de envío por separado (transportista y guía de rastreo si aplica)."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         orders = odoo.search_read(
             "sale.order",
             [("partner_id", "child_of", _commercial_id(partner_id) or partner_id), ("state", "in", ["sale", "done"])],
@@ -4448,6 +4560,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         "necesito mi factura", "me mandas la factura", "factura en PDF".
         Requiere el ID interno obtenido de listar_facturas (el número después de "ID:").
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         if not ch_id:
             return "No hay canal activo para enviar el PDF."
         try:
@@ -4473,10 +4587,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         esa solo manda un PDF por WhatsApp, sin XML.
         Requiere el ID interno obtenido de listar_facturas (el número después de "ID:").
         """
+        if _MODO_CLIENTE and not _es_doc_del_cliente('account.move', invoice_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             result = odoo.execute_kw(
                 "account.move", "jwb_enviar_factura_completa_correo",
                 [[invoice_id], email],
+                # Con el chat, Odoo comprueba también que la factura sea del cliente.
+                {"channel_id": ch_id} if ch_id else None,
             )
         except Exception as e:
             return f"Error enviando la factura: {str(e)[:200]}"
@@ -4499,6 +4617,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def listar_tickets_cliente(partner_id: int, limit: int = 5) -> str:
         """Listar los tickets de soporte de un cliente."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         try:
             tickets = odoo.search_read(
                 "helpdesk.ticket", [("partner_id","=",partner_id)],
@@ -4515,6 +4636,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def crear_ticket_garantia(partner_id: int, asunto: str, descripcion: str = "") -> str:
         """Crear un ticket de soporte o garantía para un cliente."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         try:
             ticket_id = odoo.create("helpdesk.ticket", {
                 "name": asunto, "partner_id": partner_id, "description": descripcion})
@@ -4525,6 +4649,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def obtener_ticket(ticket_id: int) -> str:
         """Obtener detalles de un ticket de soporte por su ID."""
+        if _MODO_CLIENTE and not _es_doc_del_cliente('helpdesk.ticket', ticket_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             recs = odoo.read("helpdesk.ticket", [ticket_id],
                              ["name","partner_id","stage_id","description","create_date"])
@@ -4541,6 +4667,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def actualizar_ticket(ticket_id: int, nota: str = "") -> str:
         """Agregar una nota interna a un ticket de soporte."""
+        if _MODO_CLIENTE and not _es_doc_del_cliente('helpdesk.ticket', ticket_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             if nota:
                 odoo.execute_kw("helpdesk.ticket", "message_post", [[ticket_id]],
@@ -4553,6 +4681,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def verificar_garantia(partner_id: int, product_name: str = "") -> str:
         """Verificar si un cliente tiene tickets de garantía activos."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         try:
             domain = [("partner_id","=",partner_id)]
             if product_name:
@@ -4567,6 +4698,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def registrar_solucion(ticket_id: int, solucion: str) -> str:
         """Registrar la solución aplicada a un ticket de soporte."""
+        if _MODO_CLIENTE and not _es_doc_del_cliente('helpdesk.ticket', ticket_id):  # seguridad
+            return _NO_ES_DEL_CLIENTE
         try:
             odoo.execute_kw("helpdesk.ticket", "message_post", [[ticket_id]],
                             {"body": f"✅ Solución: {solucion}", "message_type": "comment",
@@ -4580,6 +4713,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def registrar_pago(partner_id: int, amount: float, invoice_id: int = 0, nota: str = "") -> str:
         """Anotar un pago de cliente (requiere confirmación posterior en Odoo)."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
+        if _MODO_CLIENTE and invoice_id and not _es_doc_del_cliente('account.move', invoice_id):
+            return _NO_ES_DEL_CLIENTE
         msg = f"💰 Pago anotado: {_fmt_currency(amount)}"
         if nota: msg += f" — {nota}"
         if invoice_id: msg += f" (factura ID:{invoice_id})"
@@ -4593,6 +4731,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def listar_pagos(partner_id: int, limit: int = 5) -> str:
         """Listar los pagos recientes de un cliente."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         pays = odoo.search_read(
             "account.payment",
             [("partner_id","=",partner_id),("payment_type","=","inbound")],
@@ -4611,6 +4752,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         ya trae la marca "⚠️ VENCIDA" cuando corresponde — es un cálculo exacto por
         fecha, NO la recalcules ni la infieras tú (ej. asumiendo que solo la más
         antigua está vencida): repite tal cual el texto que devuelve esta tool."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         from datetime import date as _date
 
         invs = odoo.search_read(
@@ -4653,6 +4797,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     @tool
     def crear_acuerdo_pago(partner_id: int, plan_descripcion: str) -> str:
         """Registrar un acuerdo de pago con un cliente."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         msg = f"🤝 Acuerdo de pago: {plan_descripcion}"
         try:
             odoo.execute_kw("res.partner", "message_post", [[partner_id]],
@@ -4823,6 +4970,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         """Crear una cotización con TODOS los productos del carrito que tienen precio mostrado y están seleccionados.
         Usar cuando el cliente confirma que quiere cotizar todos los ítems del carrito.
         Más eficiente que llamar crear_cotizacion + agregar_linea_cotizacion línea por línea."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         if not ch_id:
             return "No hay canal activo."
         try:
@@ -4917,6 +5067,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         if email: domain.append(("email","ilike",email))
         partners = odoo.search_read("res.partner", domain,
                                     ["name","email","phone","id"], limit)
+        if _MODO_CLIENTE and partners:  # seguridad: igual que buscar_cliente
+            _ok = set(_ids_del_cliente("res.partner", [p["id"] for p in partners]))
+            partners = [p for p in partners if p["id"] in _ok]
         if not partners:
             return "No se encontraron contactos."
         return "\n".join(
@@ -5082,6 +5235,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         externa da el nombre, la guía y el link de rastreo. Usar cuando el cliente
         pregunte por su pedido, domicilio, entrega o envío sin dar un número de orden
         puntual — si ya tienes un order_id específico usa estado_entrega(order_id)."""
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         try:
             orders = odoo.search_read(
                 "sale.order",
@@ -5122,6 +5278,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         Usar para mostrar al cliente el precio del envio antes de que confirme.
         Si el cliente confirma el envio, despues llama agregar_envio_orden(order_id).
         Si el cliente prefiere recoger en tienda, NO llames agregar_envio_orden."""
+        if _MODO_CLIENTE:  # seguridad: solo pedidos del cliente del chat
+            order_id, _ = _resolver_order_id_cliente(order_id, estados=_TODOS_LOS_ESTADOS)
+            if not order_id:
+                return _NO_ES_DEL_CLIENTE
         try:
             orders = odoo.read("sale.order", [order_id], ["name", "state", "carrier_id"])
             if not orders:
@@ -5466,6 +5626,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         partner, o inferido de su historial de pedidos). USAR antes de crear cotización
         cuando confirma compra; si retorna carrier, usa agregar_envio_orden.
         """
+        partner_id = _cliente_del_chat(partner_id)  # seguridad: el cliente es el del chat
+        if _MODO_CLIENTE and not partner_id:
+            return _SIN_CLIENTE
         if not partner_id:
             return "No hay cliente activo para revisar."
         try:

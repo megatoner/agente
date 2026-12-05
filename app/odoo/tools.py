@@ -2289,6 +2289,27 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             logger.warning("_producto_permitido(%s): %s", product_id, e)
             return False
 
+    def _enlaces_por_medida(vs):
+        """{variant_id: enlace que abre la página con esa medida ya seleccionada}. Odoo trae en website_url TODOS los
+        valores de la variante; aquí se deja solo el que la distingue de sus hermanas (…?attribute_values=2234)."""
+        if not _bot_site_url:
+            return {}
+        grupos = {}
+        for v in vs:
+            url = v.get("website_url") or ""
+            if "?attribute_values=" not in url:
+                continue
+            base, valores = url.split("?attribute_values=", 1)
+            grupos.setdefault(base, []).append((v["id"], valores.split(",")))
+        out = {}
+        for base, hermanas in grupos.items():
+            comunes = set.intersection(*(set(vals) for _i, vals in hermanas))
+            for vid, vals in hermanas:
+                propios = [x for x in vals if x not in comunes]
+                if propios:
+                    out[vid] = f"{_bot_site_url}{base}?attribute_values={','.join(propios)}"
+        return out
+
     def _variantes_catalogo(tmpl_ids):
         """{tmpl_id: [{id, medida, precio}]} con TODAS las variantes publicadas que
         tienen precio real (>0) con la lista del bot. 'medida' sale del paréntesis
@@ -2299,9 +2320,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         vs = odoo.search_read(
             "product.product",
             [("product_tmpl_id", "in", tmpl_ids), ("active", "=", True), ("is_published", "=", True)],
-            ["id", "display_name", "product_tmpl_id", "qty_available"], limit=200,
+            ["id", "display_name", "product_tmpl_id", "qty_available", "website_url"], limit=200,
             **({"context": _wh_ctx} if _warehouse_id else {}),
         )
+        enlaces = _enlaces_por_medida(vs)
         for v in vs:
             tid = v["product_tmpl_id"][0] if isinstance(v["product_tmpl_id"], (list, tuple)) else v["product_tmpl_id"]
             dn = v.get("display_name") or ""
@@ -2312,14 +2334,21 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             out.setdefault(tid, []).append({
                 "id": v["id"], "medida": medida, "precio": precio,
                 "stock": v.get("qty_available") or 0,
+                "url": enlaces.get(v["id"], ""),
             })
         for tid in out:
             out[tid].sort(key=lambda x: x["medida"])
         return out
 
+    _REGLA_URL_MEDIDA = (
+        "Si el cliente ya eligió la medida, envía la URL_MEDIDA de esa medida (abre la página con ella ya "
+        "seleccionada). Cópiala completa y exacta."
+    )
+
     _REGLA_SOBRE_PEDIDO = (
-        "SOBRE PEDIDO = hoy no hay existencias, pero SÍ se cotiza normal. Dile al cliente que es sobre "
-        "pedido y que un asesor le confirma el tiempo de entrega; nunca prometas fecha ni entrega inmediata."
+        "SOBRE PEDIDO = hoy no hay existencias, pero SÍ se vende normal. Es una marca interna: NO le digas al "
+        "cliente «sobre pedido». Explica la entrega con la campaña vigente de tus instrucciones (si no hay, un "
+        "asesor le confirma el tiempo); nunca prometas fecha distinta a esa ni entrega inmediata."
     )
 
     def _formato_catalogo(ref, prods, medida_pedida=None):
@@ -2347,6 +2376,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                     lines.append(
                         f"      • ID:{v['id']} | {med}PRECIO_x1:{_fmt_currency(v['precio'])}"
                         f"{_txt_lista(v['id'])} | {existencias}"
+                        + (f" | URL_MEDIDA:{v['url']}" if v["url"] else "")
                     )
                 else:
                     lines.append(f"      • ID:{v['id']} | {med}❌ AGOTADO (no cotizar)")
@@ -2363,6 +2393,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             lines.append("6. " + _REGLA_SOBRE_PEDIDO)
         if any("PRECIO_LISTA" in ln for ln in lines):
             lines.append("7. " + _REGLA_PRECIO_LISTA)
+        if any("URL_MEDIDA" in ln for ln in lines):
+            lines.append("8. " + _REGLA_URL_MEDIDA)
         return "\n".join(lines)
 
     _NUM_PALABRAS = {"un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
@@ -2444,6 +2476,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                         f"PRODUCT_ID:{v['id']} | {nombre} | Qty:{q} | {estado} | "
                         + (f"Stock:{v['stock']:.0f}" if v["stock"] > 0 or not _sin_stock_ok else "SOBRE PEDIDO")
                         + f" | PRECIO_x1:{_fmt_currency(v['precio'])}{_txt_lista(v['id'])}"
+                        + (f" | URL_MEDIDA:{v['url']}" if v["url"] else "")
                     )
             if qty is None:
                 lines.append(f"(No se detectó cantidad para '{seg}': asume 1 solo si el cliente "
@@ -2451,6 +2484,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         lines.append("Cada medida tiene su propio ID y precio: cotiza SOLO la que el cliente eligió.")
         if any("PRECIO_LISTA" in ln for ln in lines):
             lines.append(_REGLA_PRECIO_LISTA)
+        if any("URL_MEDIDA" in ln for ln in lines):
+            lines.append(_REGLA_URL_MEDIDA)
         if any("SOBRE PEDIDO" in ln for ln in lines):
             lines.append(_REGLA_SOBRE_PEDIDO)
         return "\n".join(lines)

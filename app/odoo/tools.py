@@ -468,6 +468,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             "sumará todos los almacenes y puede ofrecer productos agotados en el "
             "suyo. Configurar 'Almacén' en jpc.whatsapp.bot.config."
         )
+    # Preventa (2026-12-04, Blizka): se cotiza aunque no haya inventario; al cliente se le dice que es
+    # sobre pedido, sin fecha. Lo activa el bot en Odoo («Cotizar sin existencias»); apagado = como siempre.
+    _sin_stock_ok = bool((odoo_context or {}).get("bot_cotiza_sin_stock"))
     # Lista de precios del bot (se aplica a nuevas cotizaciones)
     _bot_pricelist_id = int((odoo_context or {}).get("bot_pricelist_id") or 0)
     # Política cuando un producto NO tiene regla en la pricelist del bot:
@@ -708,6 +711,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         mensaje de error con instrucción para el agente — el llamador NO debe
         crear la línea.
         """
+        if _sin_stock_ok:
+            return None
         try:
             prods = odoo.search_read(
                 "product.product", [("id", "=", product_id)],
@@ -2284,6 +2289,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             out[tid].sort(key=lambda x: x["medida"])
         return out
 
+    _REGLA_SOBRE_PEDIDO = (
+        "SOBRE PEDIDO = hoy no hay existencias, pero SÍ se cotiza normal. Dile al cliente que es sobre "
+        "pedido y que un asesor le confirma el tiempo de entrega; nunca prometas fecha ni entrega inmediata."
+    )
+
     def _formato_catalogo(ref, prods, medida_pedida=None):
         """Texto para el agente con producto → variantes (ID, medida, precio)."""
         tmpl_ids = []
@@ -2304,10 +2314,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             lines.append("  - " + cab)
             for v in vs:
                 med = f"Medida:{v['medida']} | " if v["medida"] else ""
-                if v["stock"] > 0:
+                if v["stock"] > 0 or _sin_stock_ok:
+                    existencias = f"Stock:{v['stock']:.0f}" if v["stock"] > 0 else "SOBRE PEDIDO"
                     lines.append(
                         f"      • ID:{v['id']} | {med}PRECIO_x1:{_fmt_currency(v['precio'])} "
-                        f"| Stock:{v['stock']:.0f}"
+                        f"| {existencias}"
                     )
                 else:
                     lines.append(f"      • ID:{v['id']} | {med}❌ AGOTADO (no cotizar)")
@@ -2320,6 +2331,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         lines.append("3. Al cotizar usa el ID de la variante con la medida que eligió el cliente.")
         lines.append("4. Si das un enlace, usa EXACTAMENTE la URL_PRODUCTO. Nunca armes URLs.")
         lines.append("5. No inventes medidas, materiales ni garantías: solo lo que digan la ficha o las FAQs.")
+        if any("SOBRE PEDIDO" in ln for ln in lines):
+            lines.append("6. " + _REGLA_SOBRE_PEDIDO)
         return "\n".join(lines)
 
     _NUM_PALABRAS = {"un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
@@ -2392,19 +2405,22 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                     medida_ok = len(vs) == 1
                 for v in vs:
                     nombre = p.get("name", "") + (f" ({v['medida']})" if v["medida"] else "")
-                    if v["stock"] <= 0:
+                    if v["stock"] <= 0 and not _sin_stock_ok:
                         estado = "❌ AGOTADO (no cotizar)"
                     else:
                         estado = "✅" if (medida_ok and not varios) else "⚠️ confirmar producto/medida"
                     q = qty if qty is not None else 1
                     lines.append(
                         f"PRODUCT_ID:{v['id']} | {nombre} | Qty:{q} | {estado} | "
-                        f"Stock:{v['stock']:.0f} | PRECIO_x1:{_fmt_currency(v['precio'])}"
+                        + (f"Stock:{v['stock']:.0f}" if v["stock"] > 0 or not _sin_stock_ok else "SOBRE PEDIDO")
+                        + f" | PRECIO_x1:{_fmt_currency(v['precio'])}"
                     )
             if qty is None:
                 lines.append(f"(No se detectó cantidad para '{seg}': asume 1 solo si el cliente "
                              "no la dijo en ningún mensaje; si no, pregúntala.)")
         lines.append("Cada medida tiene su propio ID y precio: cotiza SOLO la que el cliente eligió.")
+        if any("SOBRE PEDIDO" in ln for ln in lines):
+            lines.append(_REGLA_SOBRE_PEDIDO)
         return "\n".join(lines)
 
     def _buscar_producto_core(referencia: str):

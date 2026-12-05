@@ -25,7 +25,7 @@ class FakeOdoo:
         if model == 'product.template':
             if any(isinstance(c, (list, tuple)) and c[0] == 'jpc_search_exact_ids' for c in (domain or [])):
                 return [{'id': 1}] if self.con_terminos else []
-            return [{'id': 7262, 'name': 'Colchón Híbrido Índigo', 'jpc_pos_name': False, 'categ_id': [1, 'C'],
+            return [{'id': 7262, 'name': 'Colchón Híbrido Índigo', 'jpc_pos_name': 'BLZ-IND', 'categ_id': [1, 'C'],
                      'public_categ_ids': [], 'website_url': '/shop/indigo', 'default_code': False,
                      'list_price': 1199900}]
         if model == 'product.product':
@@ -81,6 +81,8 @@ for tool, args in [('buscar_referencias_mensaje', {'mensaje': 'colchon indigo 14
 s = correr(BLIZKA, False, 'obtener_cotizacion', {'order_id': 501})
 linea = next((ln for ln in s.splitlines() if ln.strip().startswith('•')), s)
 check('obtener_cotizacion en Blizka: la línea muestra el unitario con descuento', '779' in linea and '199' not in linea, s)
+s = correr(BLIZKA, False, 'buscar_producto', {'referencia': 'colchon indigo'})
+check('buscar_producto en Blizka usa el nombre, no el código corto', 'Índigo' in s and 'BLZ-IND' not in s, s)
 s = correr({'bot_website_id': 1}, True, 'obtener_precio', precio)
 check('catálogo con términos (Megatoner): sin cambio', '199' in solo_precio(s) and 'antes' not in s, s)
 s = correr({}, True, 'obtener_precio', precio)

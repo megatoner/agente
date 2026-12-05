@@ -2518,7 +2518,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 ["id", "jpc_pos_name", "name", "website_url", "categ_id", "jpc_marca"],
                 limit=20,
             )
-            pos_name_map = {t["id"]: (t["jpc_pos_name"] or t["name"]) for t in tmpls}
+            # Catálogo simple (Blizka): el nombre corto de caja es un código interno (BLZ-ALM-F3P)
+            # que al cliente no le dice nada; se usa el nombre del producto.
+            _nombre_llano = _bot_restringido and _catalogo_simple()
+            pos_name_map = {t["id"]: (t["name"] if _nombre_llano else (t["jpc_pos_name"] or t["name"])) for t in tmpls}
             url_map = {
                 t["id"]: (_bot_site_url + t["website_url"])
                 if t.get("website_url") else ""

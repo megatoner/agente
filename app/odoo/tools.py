@@ -272,6 +272,48 @@ def _detectar_repuesto(texto):
     return None
 
 
+# «HP 230A/230X» a secas son DOS cartuchos: el CF230A/X («30A/30X», monocromo M203/M227) y el
+# W2300-W2303 («230A/230X», color 4201/4301/4303). El catálogo solo tiene el primero y se ofrecía
+# siempre, aunque el cliente pidiera el juego de 4 colores.
+_RE_230 = re.compile(r'(?<![A-Za-z0-9])(?:hp\s?)?230\s?([AX])(?![A-Za-z0-9])', re.IGNORECASE)
+_RE_230_MONO = re.compile(r'CF\s?230|M\s?203|M\s?227|LBP\s?16|CRG|\b051\b|(?<!\d)30[AX]\b', re.IGNORECASE)
+
+
+def _aclarar_230(texto):
+    """Instrucción para no confundir los dos «230», o '' si el texto no es ambiguo."""
+    m = _RE_230.search(texto or '')
+    if not m or _RE_230_MONO.search(texto):
+        return ''
+    v = m.group(1).upper()
+    return (
+        f"⚠️ «230{v}» es ambiguo: son dos cartuchos HP distintos. NO ofrezcas ni cotices ninguno todavía.\n"
+        f"- CF230{v} (también 30{v}): negro, impresoras M203/M227. Sí está en catálogo: busca 'CF230{v}'.\n"
+        f"- 230{v} de color (W2300{v} negro, W2301{v} cian, W2302{v} amarillo, W2303{v} magenta): impresoras "
+        f"Color LaserJet 4201/4301/4303. Búscalo como 'W2300{v}'.\n"
+        "Si el cliente ya dijo el modelo de impresora o pidió colores, usa esa pista y no preguntes; si no, "
+        "pregúntale el modelo de la impresora."
+    )
+
+
+# Lo que se consigue SOBRE PEDIDO (decisión del usuario, 2026-12-16): no está en el catálogo, un
+# asesor lo cotiza. De cintas hay algunas en catálogo.
+_RE_SOBRE_PEDIDO = re.compile(
+    r'\b(papel(?:es)?|resmas?|etiquetas?|stickers?|ribbons?|cintas?|cabezal(?:es)?|plotters?|impresoras?)\b',
+    re.IGNORECASE)
+# Con estas palabras el producto DEBE ser eso: «ribbon 110mm x 300m» ofrecía tintas Epson 664 por los números.
+_RE_SOLO_ESO = (
+    (re.compile(r'\b(papel|resma)', re.IGNORECASE), re.compile(r'papel|resma', re.IGNORECASE)),
+    (re.compile(r'\b(etiqueta|sticker)', re.IGNORECASE), re.compile(r'etiqueta|sticker|r[oó]tulo', re.IGNORECASE)),
+    (re.compile(r'\b(ribbon|cintas?)\b', re.IGNORECASE), re.compile(r'cinta|ribbon', re.IGNORECASE)),
+)
+
+
+def _es_otro_producto(texto, producto):
+    """True si el texto pide papel, etiquetas o cinta y el producto hallado es otra cosa."""
+    nombre = "%s %s" % (producto.get('name') or '', producto.get('categ_name') or '')
+    return any(pide.search(texto or '') and not es.search(nombre) for pide, es in _RE_SOLO_ESO)
+
+
 def _msg_repuesto_no_encontrado(busqueda_tipo, referencia, instruccion_fn=None):
     """Mensaje guia para el LLM cuando un repuesto pedido no esta en catalogo.
 
@@ -581,6 +623,13 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         partes = [f"Dile al cliente algo como: '{mensaje}'"]
         if escalar and _solicitudes:
             motivo = motivo_escalar or f"{categoria}: {referencia}"
+            _pedido = ""
+            if _RE_SOBRE_PEDIDO.search(referencia or ''):
+                _pedido = (
+                    "\nSi lo que quiere es COMPRAR papel, una impresora, un cabezal o una cinta (no el "
+                    "cartucho de su impresora): dile que eso lo manejamos SOBRE PEDIDO y que un asesor le "
+                    "confirma precio y tiempo; pide antes la referencia y la cantidad si faltan."
+                )
             return (
                 "Dile al cliente que esa referencia no la ves en el catálogo en línea y que le dejas la "
                 "consulta a un asesor para que revise disponibilidad y precio con proveedores y le escriba "
@@ -588,6 +637,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 "seguir con lo demás que necesite.\n"
                 f"Usa registrar_solicitud_asesor(categoria='producto', motivo='{motivo}', detalle=...) con "
                 "cantidad, marca y modelo de impresora si los dio. NO uses escalar_a_asesor por esto."
+                + _pedido
             )
         if escalar:
             motivo = motivo_escalar or f"{categoria}: {referencia}"
@@ -2552,6 +2602,12 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             return res
 
         res = _con_candado(_buscar_producto_core_base(referencia))
+        if res[0] and not _catalogo_simple() and any(_es_otro_producto(referencia, p) for p in res[0]):
+            prods = [p for p in res[0] if not _es_otro_producto(referencia, p)]
+            res = (prods, [p["id"] for p in prods if p.get("en_stock")], res[2], res[3] if prods else 'similar')
+        if not res[0] and res[3].startswith('ambigua_marca') and _es_otro_producto(referencia, {}):
+            # «papel carta 500 hojas 75 g» preguntaba por la marca de la impresora («500»).
+            res = ([], [], res[2], 'similar')
         if res[0] or res[3] != 'ninguna' or _catalogo_simple():
             return res
         from app.odoo import fabricante_impresoras as _fab
@@ -3285,6 +3341,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         con imagen y precio. Usa NOMBRE_EXACTO, PRECIO_x1 y URL_PRODUCTO retornados,
         textualmente.
         """
+        if _aclarar_230(referencia):
+            return _aclarar_230(referencia)
         prods, ids, ref, busqueda_tipo = _buscar_producto_core(referencia)
         if not prods and _bot_restringido and _catalogo_simple() and busqueda_tipo == 'ninguna':
             return (
@@ -3368,6 +3426,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         Si el cliente elige uno: seleccionar_linea_carrito(product_id).
         Si pide otra cantidad: obtener_precio(product_id, partner_id, qty).
         """
+        if _aclarar_230(referencia):
+            return _aclarar_230(referencia)
         prods, ids, ref, busqueda_tipo = _buscar_producto_core(referencia)
         if not prods:
             if busqueda_tipo == 'sin_precio_canal':
@@ -5005,9 +5065,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         """Deja una TAREA a un asesor y TÚ SIGUES atendiendo (no pausa ni transfiere el chat).
 
         Úsala en vez de escalar_a_asesor para: 'producto' (referencia, repuesto o impresora que no
-        está en el catálogo), 'entrega' (horario, día, portería u observación para el mensajero),
+        está en el catálogo), 'entrega' (horario, día, portería u observación para el mensajero;
+        guía de transportadora que aún no aparece en el pedido),
         'servicio' (técnico, mantenimiento o visita; antes pide equipo, falla, dirección y horario)
-        y 'contacto' (dato de otra área). NO la uses con reclamos, garantías, pagos, cancelaciones,
+        'contacto' (correo o dato de cartera/contabilidad, o certificados que el cliente envía) y
+        'otro' (p. ej. cotización en PDF por correo). NO la uses con reclamos, garantías, pagos, cancelaciones,
         descuentos ni clientes molestos: eso es escalar_a_asesor.
 
         categoria: producto | entrega | servicio | contacto | otro. motivo: una línea concreta.
@@ -5265,6 +5327,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         Reutiliza _buscar_producto_core para tokenizar igual que buscar_producto_cotizacion."""
         if not query.strip():
             return "Por favor proporciona un término de búsqueda."
+        if _aclarar_230(query):
+            return _aclarar_230(query)
 
         # Reutilizar la misma lógica de búsqueda tokenizada
         prods, ids, ref, busqueda_tipo = _buscar_producto_core(query)
@@ -5918,6 +5982,22 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             return "Indica la referencia del producto que necesitas (ej: 85A, 664, CE285A)."
         if _bot_restringido and _catalogo_simple():
             return _referencias_catalogo(mensaje)
+        # Ambiguo: se pregunta antes de buscar, para no dejar en el carrito el que no es. Si pidió algo
+        # más, eso se busca igual y el aviso va primero.
+        _aviso_230 = _aclarar_230(mensaje)
+        if _aviso_230:
+            _resto = _RE_230.sub(' ', mensaje)
+            if not _re.search(r'[A-Za-z]{1,6}\d{2,}|\d{2,}[A-Za-z]|\d{3,}', _resto):
+                return _aviso_230
+            return _aviso_230 + "\n\nLo demás que pidió:\n" + buscar_referencias_mensaje.invoke({"mensaje": _resto})
+
+        # Papel, etiquetas o cinta: las medidas («110mm x 300m») no son referencias de cartucho.
+        if _es_otro_producto(mensaje, {}):
+            _sin_medidas = _re.sub(
+                r'\b\d+(?:[.,]\d+)?\s?(?:mm|cm|mts?|m|grs?|g|hojas|rollos)\b|\b\d+\s?x\s?\d+\b', ' ', mensaje,
+                flags=_re.IGNORECASE)
+            if not _re.search(r'[A-Za-z]{1,6}-?\d{2,}|\d{2,}[A-Za-z]|\d{3,}', _sin_medidas):
+                return buscar_producto_ficha.invoke({"query": mensaje})
 
         # Limpiar modificadores genericos del mensaje
         # NOTA: 'tambor' y 'drum' NO van aqui \u2014 son tipos de repuesto, no ruido.

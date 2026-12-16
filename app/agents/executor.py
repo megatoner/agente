@@ -816,8 +816,10 @@ def run_agent(
             "\n\n[TAREA AL ASESOR EN VEZ DE ESCALAR]\n"
             "Para estos casos usa registrar_solicitud_asesor y SIGUE atendiendo, aunque otra "
             "instrucción diga escalar: producto, repuesto o impresora que no está en el catálogo; "
-            "horario, día u observación de entrega; servicio técnico o mantenimiento; dato de otra "
-            "área. Con escalar_a_asesor solo: reclamos, garantías, pagos, cancelaciones, precio "
+            "horario, día u observación de entrega; número de guía que todavía no aparece en el "
+            "pedido; servicio técnico o mantenimiento; correo o dato de otra área (cartera, "
+            "contabilidad), certificados o documentos que el cliente envía, y cotización en PDF "
+            "por correo. Con escalar_a_asesor solo: reclamos, garantías, pagos, cancelaciones, precio "
             "especial o crédito, clientes molestos, o si insisten en hablar con una persona.\n"
         )
 

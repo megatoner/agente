@@ -227,6 +227,56 @@ _RE_PREFIJO_CARTUCHO = re.compile(
     r'(?<![A-Za-z0-9])(?:(crg|tk)[\s-]+|(tn|dr|cf|ce|cb)-)(?=\d{2,})', re.IGNORECASE)
 
 
+# «M432FDN», «M4103FDW»: HP antepone M (MFP) al modelo y el catálogo lo tiene como «432fdn». Se exige un sufijo
+# de IMPRESORA de 2+ letras: la impresora «M125a» no usa el tóner 125A, ni «M1500X» es una impresora.
+_RE_M_IMPRESORA = re.compile(r'm(\d{3,4}(?:c?d[nw]|f?d[nw]|f[nw]|nw|c?fd[nw]|snw|sdw|dne|dwe|fdne|fdwe|nfw|fnw))')
+# Repuestos y accesorios: su código no es el del cartucho de esa impresora.
+_RE_NO_CARTUCHO = re.compile(r'\b(cajas?|mantenimiento|motor|cables?|repuestos?|rodillos?|chips?|placa|tarjeta)\b',
+                             re.IGNORECASE)
+
+
+def _norm_codigo(texto):
+    return re.sub(r'[^a-z0-9]', '', (texto or '').lower())
+
+
+def _variantes_codigo(texto):
+    """Otras formas de escribir el mismo código, normalizadas (solo letras y números), la más fiel primero.
+
+    Último recurso cuando ninguna fuente encontró nada: «M-MLTD111S» → mltd111s (= «MLT-D111S»), «M432FDN» →
+    432fdn, «CF283AMXTS» → cf283a, «W1105Xsc» → w1105x, «TK 3402» → tk3402. Solo códigos con letras y 2+
+    dígitos: un número suelto es ambiguo y lo atienden las demás fases.
+    """
+    if _RE_NO_CARTUCHO.search(texto or ''):
+        return []
+    tokens = re.findall(r'[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*', texto or '')
+    bases = list(tokens)
+    for a, b in zip(tokens, tokens[1:]):
+        # «LaserJet Pro 400 M401dne»: «Pro 400» es el nombre de la serie, no un código.
+        if a.lower() not in ('pro', 'mfp', 'jet', 'tank', 'plus', 'de', 'con', 'para', 'por') and \
+                re.fullmatch(r'[A-Za-z]{2,4}', a) and re.match(r'[A-Za-z]?\d', b):
+            bases.append(a + b)
+    out = []
+
+    def agregar(v):
+        if len(v) >= 4 and len(re.findall(r'\d', v)) >= 2 and not v.isdigit() and v not in out:
+            out.append(v)
+
+    for t in bases:
+        formas = [t]
+        sin_m = re.sub(r'^M[-_](?=[A-Za-z])', '', t, flags=re.IGNORECASE)   # prefijo de los códigos de la casa
+        if sin_m != t:
+            formas.append(sin_m)
+        for f in formas:
+            n = _norm_codigo(f)
+            agregar(n)
+            agregar(re.sub(r'(?<=\d)([axy]?)mxts$', r'\1', n))     # código de otro fabricante de compatibles
+            agregar(re.sub(r'(?<=\d[axy])(?:sc|cc)$', '', n))       # sc/cc = sin chip / con chip
+            m = _RE_M_IMPRESORA.fullmatch(n)
+            if m:
+                agregar(m.group(1))
+    return out
+
+
 def _codigos_propios_de_marca(marca, texto):
     """Candidatos a término exacto: el código con el prefijo propio de `marca` tal como se escribió y sin
     guion/espacio («CRG-137» → ['CRG-137', 'CRG137']). Vacío si la marca no tiene prefijo propio o no hay código."""
@@ -558,6 +608,20 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         f for f in ((odoo_context or {}).get("busqueda_fuentes") or [])
         if isinstance(f, dict) and f.get("tipo")
     ]
+
+    # Empresa relacionada (miembro/principal) a cuyo nombre se arma el pedido de este chat; 0 = la del
+    # contacto. Mutable: facturar_a_otra_empresa la cambia y vale desde ese mismo turno.
+    _empresa_uso = {"id": int(((odoo_context or {}).get("empresas_pedido") or {}).get("en_uso_id") or 0),
+                    "elegir": bool(((odoo_context or {}).get("empresas_pedido") or {}).get("por_elegir"))}
+    _FALTA_EMPRESA = (
+        "⏸️ NO se creó la cotización: falta saber para cuál empresa es. Pregúntale AHORA «¿Para cuál empresa es este "
+        "pedido?» con los nombres de [A NOMBRE DE QUIÉN VA EL PEDIDO]. Si ya lo dijo en esta conversación, llama "
+        "facturar_a_otra_empresa(empresa, para='nuevo') con ese nombre (sirve también para la propia) y vuelve a "
+        "crearla. No escales por esto.")
+
+    def _cliente_del_pedido(pid):
+        """A nombre de quién nace una cotización."""
+        return _empresa_uso["id"] or _commercial_id(pid) or pid
 
     _commercial_cache = {}
 
@@ -1419,6 +1483,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         else:
             lineas.append("Documento (NIT/cédula): NO tiene — hay que pedirlo.")
         lineas.append(f"Nombre: {res.get('nombre') or 'N/A'}")
+        if res.get("empresa_en_uso"):
+            lineas.append(f"(El pedido va a nombre de {res['empresa_en_uso']}: estos datos son los de esa empresa.)")
         lineas.append(f"Correo: {res['correo']}" if res["tiene_correo"] else "Correo: NO tiene — hay que pedirlo.")
         lineas.append(f"Teléfono: {res['telefono']}" if res["tiene_telefono"] else "Teléfono: NO tiene — hay que pedirlo.")
         _term = res.get("payment_term") or "Pago de Contado"
@@ -1966,6 +2032,36 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         except Exception as e:
             logger.warning("_marcas_distintas: %s", e)
             return set()
+
+    def _por_codigo_normalizado(texto, tmpl_filter=None, solo_exactos=False):
+        """(tmpl_ids, 'exacta'|'similar') del término de búsqueda que es el MISMO código escrito de otra forma
+        (ver _variantes_codigo). Igualdad completa, nunca parcial; con marcas OEM distintas no se elige.
+        Con marca nombrada (`tmpl_filter`) valen los de esa marca y los que tienen «Megatoner» como marca OEM."""
+        for v in _variantes_codigo(texto):
+            # Un modelo de impresora («M426fdw») puede usar varios cartuchos: antes de las demás fases no se
+            # fija en su término exacto, o se perdería el 26A y quedaría solo el 26X.
+            if solo_exactos and re.search(r'\d(?:c?f?d[nw]e?|f[nw]|nw|snw|sdw|n?fw)$', v):
+                continue
+            numero = max(re.findall(r'\d+', v), key=len)
+            try:
+                term_ids = [t["id"] for t in odoo.search_read(
+                    "jpc.product.search.term", [("name", "ilike", numero)], ["id", "name"], limit=2000)
+                    if _norm_codigo(t["name"]) == v]
+                if not term_ids:
+                    continue
+                campos = (("jpc_search_exact_ids", "exacta"), ("jpc_search_similar_ids", "similar"))
+                for campo, tipo in campos[:1] if solo_exactos else campos:
+                    dom = [(campo, "in", term_ids), ("active", "=", True), ("is_published", "=", True)]
+                    if tmpl_filter is not None:
+                        dom += ["|", ("id", "in", tmpl_filter), ("jpc_marca_oem_id.name", "=ilike", "megatoner")]
+                    ids = [p["id"] for p in odoo.search_read("product.template", dom, ["id"], limit=10)]
+                    if ids and len(_marcas_distintas(ids)) <= 1:
+                        logger.info("_por_codigo_normalizado: %r resuelto como %r (%s) tmpl=%s", texto, v, tipo, ids)
+                        return ids, tipo
+            except Exception as e:
+                logger.warning("_por_codigo_normalizado: %s", e)
+                return [], None
+        return [], None
 
     def _enrich_prods(prods):
         """Agrega jpc_pos_name y URL del sitio web (megatoner.co) a cada product.product."""
@@ -2994,6 +3090,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                         tmpl_ids = _exact(tok, _tmpl_filter)
                         if tmpl_ids:
                             break
+                if not tmpl_ids:
+                    # El mismo código escrito de otra forma, ANTES de adivinar por el número: «105XSC»
+                    # daba tintas Epson 774 y «151XSC» un tóner Ricoh.
+                    tmpl_ids = _por_codigo_normalizado(ref, _tmpl_filter, solo_exactos=True)[0]
                 if tmpl_ids:
                     busqueda_tipo = 'exacta'
                     prods = _tmpl_to_prods(tmpl_ids)
@@ -3139,6 +3239,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                         logger.info("_buscar_producto_core: código propio de %s %r resuelto sin filtro de marca ref=%r",
                                     _marca_detectada.get('nombre'), _cand, ref)
                         break
+
+        # Último recurso: el mismo código escrito de otra forma («M-MLTD111S», «M432FDN», «CF283AMXTS»).
+        if not prods:
+            _ids_norm, _tipo_norm = _por_codigo_normalizado(ref, _tmpl_filter)
+            if _ids_norm:
+                prods = _tmpl_to_prods(_ids_norm)
+                if prods:
+                    busqueda_tipo = _tipo_norm
 
         # Registrar el término como «no encontrado» SOLO si ninguna fuente lo resolvió. Antes se
         # registraba al entrar a la fase 3, sin saber aún si un atributo lo resolvía, y la lista de
@@ -3640,7 +3748,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         if _MODO_CLIENTE and not partner_id:
             return _SIN_CLIENTE
         # Usar la empresa (commercial_partner_id) en lugar del contacto individual
-        effective_partner_id = _commercial_id(partner_id) or partner_id
+        if _empresa_uso["elegir"]:
+            return _FALTA_EMPRESA
+        effective_partner_id = _cliente_del_pedido(partner_id)
         vals = {
             "partner_id": effective_partner_id,
             "state": "draft",
@@ -3914,10 +4024,17 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             recs = odoo.read("sale.order", [order_id], ["name", "amount_total"])
             if not recs:
                 return f"✅ Orden {order_id} confirmada."
+            # El domicilio puede venir de un turno anterior: lo que manda es el pedido, no qué tools se
+            # llamaron en este (caso canal 1847, 2026-12-16: se volvió a preguntar domicilio o recogida).
+            _envio = ""
+            if odoo.search_read("sale.order.line", [("order_id", "=", order_id), ("is_delivery", "=", True)],
+                                ["id"], limit=1):
+                _envio = (" ENVIO_YA_INCLUIDO: el domicilio y la dirección ya quedaron en el pedido; NO vuelvas "
+                          "a preguntar si es domicilio o recogida.")
             name = recs[0]["name"]
             total = recs[0].get("amount_total", 0)
             return (f"✅ Orden {name} confirmada — Total: {_fmt_currency(total)}. "
-                    f"Usa este total exacto al confirmarle al cliente, no un valor calculado de memoria.")
+                    f"Usa este total exacto al confirmarle al cliente, no un valor calculado de memoria." + _envio)
         except Exception as e:
             return f"Error al confirmar: {str(e)}"
 
@@ -5094,6 +5211,30 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         )
 
     @tool
+    def facturar_a_otra_empresa(empresa: str, para: str = "actual") -> str:
+        """El cliente quiere el pedido o la factura a nombre de OTRA empresa (miembro o principal de la suya),
+        o volver a la propia. empresa: el nombre o NIT que dijo el cliente. para: 'actual' = el pedido que
+        tiene abierto o acaba de confirmar (por defecto); 'nuevo' = un pedido que aún no empieza.
+
+        Pasa la cotización abierta sin cambiar precios. Úsala ANTES de confirmar. Si ya está confirmada o
+        facturada, o la empresa no está relacionada, deja la tarea al asesor: sigue lo que diga la respuesta.
+        NO uses completar_datos_facturacion para esto.
+        """
+        if not ch_id:
+            return "Sin canal activo, no se puede cambiar la empresa."
+        try:
+            res = odoo.execute_kw("discuss.channel", "jwb_facturar_a_empresa", [[ch_id], empresa, para])
+        except Exception as e:
+            logger.warning("facturar_a_otra_empresa canal=%s: %s", ch_id, e)
+            return ("❌ No se pudo cambiar la empresa. NO confirmes el pedido y usa escalar_a_asesor con el motivo "
+                    "'Facturar a otra empresa'.")
+        if "empresa_id" in res:
+            _empresa_uso["id"] = int(res.get("empresa_id") or 0)
+        if res.get("ok"):
+            _empresa_uso["elegir"] = False
+        return (res.get("mensaje") or "") + "\nEl cliente todavía NO sabe nada: cuéntaselo tú en tu respuesta."
+
+    @tool
     def limpiar_carrito() -> str:
         """Limpiar el carrito de estado (producto y cotización pendiente).
         Usar cuando el cliente empieza una consulta completamente nueva o cancela el pedido actual."""
@@ -5234,7 +5375,9 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             sale_ref = c.get("sale_order_id")
             order_id = (sale_ref[0] if isinstance(sale_ref, list) else sale_ref) if sale_ref else None
             if not order_id:
-                _eff_partner = _commercial_id(partner_id) or partner_id
+                if _empresa_uso["elegir"]:
+                    return _FALTA_EMPRESA
+                _eff_partner = _cliente_del_pedido(partner_id)
                 order_id = odoo.create("sale.order", {
                     "partner_id": _eff_partner,
                     "state": "draft",
@@ -6016,6 +6159,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         )
         # «CRG-137» / «CRG 137» → «CRG137» (ver _RE_PREFIJO_CARTUCHO): sin esto la referencia era solo «137».
         mensaje_n = _RE_PREFIJO_CARTUCHO.sub(lambda m: m.group(1) or m.group(2), mensaje)
+        # «2 M-MLTD111S»: la «M-» de los códigos de la casa separaba la cantidad de su referencia.
+        mensaje_n = _re.sub(r'(?<![A-Za-z0-9-])M-(?=[A-Za-z]{1,6}\d{2,})', '', mensaje_n, flags=_re.IGNORECASE)
         mensaje_n = _numeros_en_palabras(mensaje_n)
         msg_clean = _MOD.sub(' ', mensaje_n)
         msg_clean = _re.sub(r' {2,}', ' ', msg_clean).strip()
@@ -6243,8 +6388,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                                 ["id"], limit=5,
                             )
                             tmpl_ids = [r["id"] for r in tmpl_recs]
-                            if tmpl_ids:
-                                confidence = "exacta"
+                    if not tmpl_ids:
+                        tmpl_ids = _por_codigo_normalizado(ref, solo_exactos=True)[0]
+                    if tmpl_ids:
+                        confidence = "exacta"
 
                 elif _paso == 'similar':
                     # Fase 2: similar en jpc_search_similar_ids (nunca para refs cortas)
@@ -6257,6 +6404,13 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                         tmpl_ids = [r["id"] for r in sim_recs]
                         if tmpl_ids:
                             confidence = "similar"
+
+                    # El mismo código escrito de otra forma, antes de quedarse solo con los dígitos:
+                    # «MLTD111S» terminaba en el 150X (por la HP M111) y entraba al carrito.
+                    if not tmpl_ids:
+                        tmpl_ids, _tipo_norm = _por_codigo_normalizado(ref)
+                        if tmpl_ids:
+                            confidence = _tipo_norm
 
                     # Fase 3: solo digitos
                     if not tmpl_ids:
@@ -6294,6 +6448,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                         tmpl_ids = _buscar_por_atributo_valor(_aid, ref, _modo_f)
                     if tmpl_ids:
                         confidence = "exacta" if _modo_f == 'exacta' and _paso != 'nombre' else "similar"
+
+            if not tmpl_ids:
+                tmpl_ids, _tipo_norm = _por_codigo_normalizado(ref)
+                if tmpl_ids:
+                    confidence = _tipo_norm
 
             # Registrar el término como «no encontrado» SOLO si ninguna fuente lo resolvió (antes se
             # registraba antes de buscar por similitud y la lista se llenaba de productos que sí existen).
@@ -6527,7 +6686,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         listar_tickets_cliente, crear_ticket_garantia, obtener_ticket, actualizar_ticket,
         verificar_garantia, registrar_solucion,
         registrar_pago, listar_pagos, enviar_estado_cuenta_whatsapp, crear_acuerdo_pago,
-        escalar_a_asesor, registrar_solicitud_asesor, limpiar_carrito, ver_carrito,
+        escalar_a_asesor, registrar_solicitud_asesor, facturar_a_otra_empresa, limpiar_carrito, ver_carrito,
         seleccionar_linea_carrito, crear_cotizacion_desde_carrito,
         search_contacts, search_odoo_model, buscar_producto_ficha, web_search,
         consultar_faq, enviar_documento_faq,

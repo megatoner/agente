@@ -374,6 +374,7 @@ def _run_with_anthropic_client(
             # re-verificación (1 vez).
             if ("confirmar_orden" in tools_used and "agregar_envio_orden" not in tools_used
                     and "calcular_envio_orden" not in tools_used and not _envio_retry_done
+                    and "ENVIO_YA_INCLUIDO" not in _tool_results_text
                     and anthropic_tools and i < max_iterations - 1
                     and _ENVIO_RE.search(output or "")):
                 _envio_retry_done = True
@@ -529,6 +530,7 @@ def _run_with_openai_client(
                 continue
             if ("confirmar_orden" in tools_used and "agregar_envio_orden" not in tools_used
                     and "calcular_envio_orden" not in tools_used and not _envio_retry_done
+                    and "ENVIO_YA_INCLUIDO" not in _tool_results_text
                     and openai_tools and i < max_iterations - 1
                     and _ENVIO_RE.search(output or "")):
                 _envio_retry_done = True
@@ -701,7 +703,8 @@ def run_agent(
         )
         if _commercial_partner_name:
             _ctx_block += (
-                f"\nLas cotizaciones/facturas de este cliente SIEMPRE quedan a nombre de "
+                f"\nLas cotizaciones/facturas de este cliente "
+                f"{'por defecto' if (ctx.get('empresas_pedido') or {}).get('propia') else 'SIEMPRE'} quedan a nombre de "
                 f"\"{_commercial_partner_name}\" (así funciona el sistema, sin importar quién "
                 f"escriba). Si el cliente menciona el nombre de una empresa y coincide con esta, "
                 f"es la MISMA cuenta — no preguntes ni pidas confirmación, solo procede."
@@ -811,6 +814,30 @@ def run_agent(
     # otro; los dos caben en el mismo mensaje.
     # Tarea al asesor sin pausar el chat. Va aquí y no en el prompt porque depende del bot: manda
     # sobre las instrucciones de escalar del prompt solo donde está encendido.
+    _emp = ctx.get("empresas_pedido") or {}
+    if _emp.get("propia"):
+        _rel = _emp.get("relacionadas") or []
+        dynamic_context += "\n\n[A NOMBRE DE QUIÉN VA EL PEDIDO]\n"
+        if _emp.get("en_uso"):
+            dynamic_context += (
+                f"Ahora los pedidos de este chat van a nombre de \"{_emp['en_uso']}\" (no de {_emp['propia']}). "
+                "Esto manda sobre lo dicho arriba.\n")
+        if _rel:
+            dynamic_context += (
+                f"Este contacto es de \"{_emp['propia']}\" y también puede pedir para: {', '.join(_rel)}.\n"
+                "Un «sí», «ok» o la cantidad NO responden para cuál empresa es.\n")
+            if _emp.get("por_elegir"):
+                dynamic_context += (
+                    "TODAVÍA NO SE SABE para cuál es el pedido que empieza (no lo supongas por pedidos anteriores). En "
+                    "cuanto muestre interés en un producto, en el MISMO mensaje donde le das el precio termina con la "
+                    "pregunta exacta «¿Para cuál empresa es este pedido?» seguida de los nombres. No la hagas en el "
+                    "saludo ni si solo pregunta por una factura, un envío o una garantía. Si él mismo ya dijo para "
+                    "cuál es, no preguntes: llama facturar_a_otra_empresa(empresa, para='nuevo'), también si es la "
+                    "propia. Sin ese dato no se puede crear la cotización.\n")
+        dynamic_context += (
+            "Si pide el pedido o la factura a nombre de otra empresa u otro NIT, usa facturar_a_otra_empresa ANTES de "
+            "confirmar. Nunca le des facturas, deuda ni pedidos anteriores de la otra empresa.\n")
+
     if ctx.get("bot_solicitudes"):
         dynamic_context += (
             "\n\n[TAREA AL ASESOR EN VEZ DE ESCALAR]\n"

@@ -1365,7 +1365,18 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         else:
             lineas.append(f"Términos de pago: {_term} (CONTADO — pregunta método de pago antes de cerrar, ver sección 7b)")
         direcciones = res.get("direcciones") or []
-        if not direcciones:
+        _conf_id = res.get("direccion_confirmada_id") or 0
+        _conf = next((d for d in direcciones if d["id"] == _conf_id), None)
+        if _conf:
+            # El cliente ya la dictó o la eligió para este pedido (caso canal 6318,
+            # 2026-12-16: la dictó y MIA le volvió a preguntar si era esa).
+            lineas.append(
+                f"Dirección de envío: YA CONFIRMADA por el cliente y fijada en el pedido — "
+                f"{_conf['etiqueta']} — {_conf['calle']}, {_conf['ciudad']}. "
+                "NO vuelvas a preguntarle si es esa ni si es domicilio o recogida; sigue con lo "
+                "que falte. Solo cámbiala si el cliente lo pide."
+            )
+        elif not direcciones:
             lineas.append("Direcciones de envío: NINGUNA guardada — hay que pedirla.")
         elif len(direcciones) == 1:
             d = direcciones[0]
@@ -1577,7 +1588,10 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 if dd.get("orden_actualizada"):
                     partes.append(
                         "Ya quedó fijada como la dirección de envío del pedido activo "
-                        "— no hace falta llamar seleccionar_direccion_envio."
+                        "— no hace falta llamar seleccionar_direccion_envio. El cliente la acaba "
+                        "de dar: cuenta como CONFIRMADA. NO le preguntes si es esa ni si es "
+                        "domicilio o recogida; puedes mencionarla en el resumen y sigue con lo "
+                        "que falte (p. ej. el método de pago)."
                     )
         if resumen.get("direccion_error"):
             partes.append(f"⚠️ {resumen['direccion_error']}")

@@ -471,6 +471,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     # Preventa (2026-12-04, Blizka): se cotiza aunque no haya inventario; al cliente se le dice que es
     # sobre pedido, sin fecha. Lo activa el bot en Odoo («Cotizar sin existencias»); apagado = como siempre.
     _sin_stock_ok = bool((odoo_context or {}).get("bot_cotiza_sin_stock"))
+    # El bot puede dejarle una tarea al asesor sin pausarse (registrar_solicitud_asesor).
+    _solicitudes = bool((odoo_context or {}).get("bot_solicitudes") and (odoo_context or {}).get("channel_id"))
     # Lista de precios del bot (se aplica a nuevas cotizaciones)
     _bot_pricelist_id = int((odoo_context or {}).get("bot_pricelist_id") or 0)
     # Política cuando un producto NO tiene regla en la pricelist del bot:
@@ -577,6 +579,16 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             categoria, referencia, default_mensaje, default_escalar,
         )
         partes = [f"Dile al cliente algo como: '{mensaje}'"]
+        if escalar and _solicitudes:
+            motivo = motivo_escalar or f"{categoria}: {referencia}"
+            return (
+                "Dile al cliente que esa referencia no la ves en el catálogo en línea y que le dejas la "
+                "consulta a un asesor para que revise disponibilidad y precio con proveedores y le escriba "
+                "por este mismo chat. NO digas que transfieres la conversación, no prometas hora y ofrécele "
+                "seguir con lo demás que necesite.\n"
+                f"Usa registrar_solicitud_asesor(categoria='producto', motivo='{motivo}', detalle=...) con "
+                "cantidad, marca y modelo de impresora si los dio. NO uses escalar_a_asesor por esto."
+            )
         if escalar:
             motivo = motivo_escalar or f"{categoria}: {referencia}"
             partes.append(f"Luego usa escalar_a_asesor con motivo '{motivo}'.")
@@ -1449,6 +1461,11 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             faltantes.append("correo")
         if not (res.get("direcciones") or []):
             faltantes.append("dirección de envío")
+        if not res.get("tiene_telefono"):
+            faltantes.append("teléfono")
+        if not faltantes:
+            # «Incompleto» sin nada concreto que pedir: bloquear aquí deja al cliente sin poder pagar.
+            return True, ""
         return False, ", ".join(faltantes)
 
     @tool
@@ -1595,6 +1612,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                     )
         if resumen.get("direccion_error"):
             partes.append(f"⚠️ {resumen['direccion_error']}")
+        _omitidos = resumen.get("contacto_omitido") or []
+        if _omitidos:
+            _cuales = " y ".join({"phone": "El teléfono", "email": "El correo"}.get(c, c) for c in _omitidos)
+            partes.append(
+                f"ℹ️ {_cuales} que dio el cliente ya está en otra ficha, así que no se guardó en la suya. "
+                "Es normal y NO es un problema: no se lo menciones, no se lo vuelvas a pedir y no escales "
+                "por esto. Sigue con la venta."
+            )
         if not partes:
             partes.append("Datos de contacto (correo/teléfono) actualizados.")
         return "\n".join(partes)
@@ -3758,15 +3783,26 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         lines_text = ""
         if o.get("order_line"):
             lines = odoo.read("sale.order.line", o["order_line"],
-                              ["product_id","product_uom_qty","price_unit","price_subtotal","discount"])
+                              ["product_id","product_uom_qty","price_unit","price_subtotal","discount",
+                               "name","display_type"])
             prod_ids = [l["product_id"][0] for l in lines if l.get("product_id")]
             prod_names = {}
             if prod_ids:
                 pp = odoo.read("product.product", prod_ids, ["jpc_pos_name", "name", "default_code"])
                 prod_names = {p["id"]: (p.get("jpc_pos_name") or p.get("name") or p.get("default_code")) for p in pp}
-            items = [f"  • {prod_names.get(l['product_id'][0], _m2o(l.get('product_id')))} "
-                     f"{_fmt_currency(_precio_neto(l))} × {l.get('product_uom_qty',0):.0f} = "
-                     f"{_fmt_currency(l.get('price_subtotal',0))}" for l in lines]
+            items = []
+            for l in lines:
+                # Notas y secciones (p. ej. «el flete se paga contra entrega») vienen sin producto:
+                # `l["product_id"][0]` reventaba y MIA no podía leer la cotización (187 veces en un mes).
+                if l.get("display_type"):
+                    if (l.get("name") or "").strip():
+                        items.append(f"  (nota) {l['name'].strip()}")
+                    continue
+                _prod = l.get("product_id")
+                _nombre = (prod_names.get(_prod[0]) or _m2o(_prod)) if _prod else (l.get("name") or "Sin producto")
+                items.append(f"  • {_nombre} "
+                             f"{_fmt_currency(_precio_neto(l))} × {l.get('product_uom_qty') or 0:.0f} = "
+                             f"{_fmt_currency(l.get('price_subtotal',0))}")
             lines_text = "\nProductos:\n" + "\n".join(items)
         return (f"Cotización: {o.get('name')}\nCliente: {_m2o(o.get('partner_id'))}\n"
                 f"Estado: {state_map.get(o.get('state',''), o.get('state',''))}\n"
@@ -4119,7 +4155,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             ) + ("" if _hay_envio else
                  "\n\n⚠️ OBLIGATORIO en tu mensaje al cliente: este valor NO incluye "
                  "el envío. Dile que si lo quiere a domicilio, te lo indique ANTES de "
-                 "pagar. No agregues envío si el cliente no lo pidió.") + AVISO_RESPONDER
+                 "pagar. No agregues envío si el cliente no lo pidió.") + AVISO_RESPONDER + AVISO_DESCUENTO_PSE
         except Exception as e:
             logger.exception("generar_link_cotizacion: error")
             return f"❌ Error generando link: {str(e)[:200]}"
@@ -4964,6 +5000,36 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 logger.warning("escalar_a_asesor: no pudo postear nota canal=%s: %s", ch_id, _e)
         return "ESCALADO_OK: asesor humano tomara el control. No respondas mas mensajes."
 
+    @tool
+    def registrar_solicitud_asesor(categoria: str, motivo: str, detalle: str = "") -> str:
+        """Deja una TAREA a un asesor y TÚ SIGUES atendiendo (no pausa ni transfiere el chat).
+
+        Úsala en vez de escalar_a_asesor para: 'producto' (referencia, repuesto o impresora que no
+        está en el catálogo), 'entrega' (horario, día, portería u observación para el mensajero),
+        'servicio' (técnico, mantenimiento o visita; antes pide equipo, falla, dirección y horario)
+        y 'contacto' (dato de otra área). NO la uses con reclamos, garantías, pagos, cancelaciones,
+        descuentos ni clientes molestos: eso es escalar_a_asesor.
+
+        categoria: producto | entrega | servicio | contacto | otro. motivo: una línea concreta.
+        detalle: todo lo que el asesor necesita para resolverlo sin releer el chat.
+        """
+        if not _solicitudes:
+            return "No disponible en este bot: usa escalar_a_asesor."
+        try:
+            res = odoo.execute_kw(
+                "discuss.channel", "jwb_registrar_solicitud", [[ch_id], categoria, motivo, detalle])
+        except Exception as e:
+            logger.warning("registrar_solicitud_asesor canal=%s: %s", ch_id, e)
+            res = None
+        if not res or not res.get("ok"):
+            return "❌ No se pudo registrar la tarea: usa escalar_a_asesor con el mismo motivo."
+        return (
+            ("✅ Tarea registrada para el asesor." if res.get("creada") else
+             "ℹ️ Esa misma tarea ya estaba registrada y sigue pendiente.")
+            + " El cliente todavía NO sabe nada: díselo tú en tu respuesta (que un asesor lo revisa y le "
+              "escribe por este mismo chat, sin prometer hora ni confirmar que se puede) y sigue "
+              "atendiéndolo. No llames escalar_a_asesor por esto."
+        )
 
     @tool
     def limpiar_carrito() -> str:
@@ -6381,7 +6447,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         listar_tickets_cliente, crear_ticket_garantia, obtener_ticket, actualizar_ticket,
         verificar_garantia, registrar_solucion,
         registrar_pago, listar_pagos, enviar_estado_cuenta_whatsapp, crear_acuerdo_pago,
-        escalar_a_asesor, limpiar_carrito, ver_carrito,
+        escalar_a_asesor, registrar_solicitud_asesor, limpiar_carrito, ver_carrito,
         seleccionar_linea_carrito, crear_cotizacion_desde_carrito,
         search_contacts, search_odoo_model, buscar_producto_ficha, web_search,
         consultar_faq, enviar_documento_faq,
@@ -6394,6 +6460,14 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         buscar_referencias_mensaje,
         *create_caja_tools(),
     ]
+
+
+# El total del link no trae el descuento por PSE: cambia al elegir PSE en la página de pago. Sin
+# esta nota MIA escalaba cada «no veo el descuento» (12 casos, nov-dic 2026).
+AVISO_DESCUENTO_PSE = (
+    "\n\n(Para ti, no lo copies: si el cliente pregunta por el descuento de PSE o dice que no lo ve, NO "
+    "escales ni cambies la cotización; consulta consultar_faq('descuento pse') y explícale lo que diga.)"
+)
 
 
 def get_odoo_tools():

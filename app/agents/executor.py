@@ -809,6 +809,18 @@ def run_agent(
     # La conversación tiene DOS hilos a la vez: lo que el cliente acaba de
     # preguntar, y lo que el pedido todavía necesita. Atender uno no cancela el
     # otro; los dos caben en el mismo mensaje.
+    # Tarea al asesor sin pausar el chat. Va aquí y no en el prompt porque depende del bot: manda
+    # sobre las instrucciones de escalar del prompt solo donde está encendido.
+    if ctx.get("bot_solicitudes"):
+        dynamic_context += (
+            "\n\n[TAREA AL ASESOR EN VEZ DE ESCALAR]\n"
+            "Para estos casos usa registrar_solicitud_asesor y SIGUE atendiendo, aunque otra "
+            "instrucción diga escalar: producto, repuesto o impresora que no está en el catálogo; "
+            "horario, día u observación de entrega; servicio técnico o mantenimiento; dato de otra "
+            "área. Con escalar_a_asesor solo: reclamos, garantías, pagos, cancelaciones, precio "
+            "especial o crédito, clientes molestos, o si insisten en hablar con una persona.\n"
+        )
+
     _pendiente = (ctx.get("checklist_pendiente") or "").strip()
     if _pendiente:
         dynamic_context += (

@@ -131,6 +131,38 @@ _ENVIO_RETRY_MSG = (
     "tienda, corrige tu respuesta: no menciones domiciliario ni una dirección de entrega."
 )
 
+# Guard: un mismo mensaje pide el documento Y pregunta cómo paga. Caso Daniel Puentes (canal 6354,
+# S72579, 2026-12-17): MIA pidió «NIT o cédula, correo y teléfono» y en el mismo mensaje «¿Cómo prefieres
+# pagar?» con botones; el cliente contestó solo el pago y el pedido se confirmó sin cédula. Regla del
+# usuario: una pregunta DESPUÉS de la otra, nunca las dos juntas. El prompt ya lo dice; esto lo asegura.
+_PIDE_DOC_RE = re.compile(r'\b(nit|c[eé]dula)\b', re.IGNORECASE)
+_PIDE_VERBO_RE = re.compile(
+    r'me\s+falta|necesito|comp[aá]rte(me|nos)|me\s+(compartes|das|regalas|env[ií]as|confirmas|pasas)|'
+    r'p[aá]same|ind[ií]came|reg[aá]lame|env[ií]ame|faltan?\b',
+    re.IGNORECASE,
+)
+_PREGUNTA_PAGO_RE = re.compile(
+    r'c[oó]mo\s+(prefieres|quieres|vas\s+a|deseas|te\s+gustar[ií]a)\s+pagar|'
+    r'(forma|medio|m[eé]todo)\s+de\s+pago\s*\?|pse\s*,\s*transferencia|pse\s+o\s+transferencia',
+    re.IGNORECASE,
+)
+
+
+def _pide_documento_y_pago(output: str) -> bool:
+    """True si el texto pide el NIT/cédula y, en el mismo mensaje, pregunta cómo paga."""
+    t = output or ""
+    return bool(_PIDE_DOC_RE.search(t) and _PIDE_VERBO_RE.search(t) and _PREGUNTA_PAGO_RE.search(t))
+
+
+_DOC_PAGO_RETRY_MSG = (
+    "[SISTEMA] Tu respuesta pide el NIT/cédula y en el MISMO mensaje pregunta cómo va a pagar. Dos "
+    "preguntas a la vez confunden: el cliente contesta solo el pago y el pedido queda sin cédula. "
+    "Reescribe la respuesta conservando todo lo demás (resumen, total, dirección, lo que haya "
+    "preguntado), pero pidiendo SOLO los datos que faltan y SIN preguntar la forma de pago ni dar "
+    "opciones de pago. La forma de pago se pregunta en el siguiente mensaje, cuando ya dio la cédula. "
+    "No vuelvas a llamar herramientas: solo reescribe el texto."
+)
+
 DEFAULT_SYSTEM_PROMPT = """Eres un agente experto en Odoo ERP. Tu trabajo es ayudar al usuario a gestionar el sistema Odoo usando las herramientas disponibles.
 
 REGLAS:
@@ -285,6 +317,7 @@ def _run_with_anthropic_client(
     iterations = 0
     _price_retry_done = False
     _envio_retry_done = False
+    _doc_pago_retry_done = False
     _tool_results_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0}
 
@@ -387,6 +420,18 @@ def _run_with_anthropic_client(
                     {"role": "user", "content": _ENVIO_RETRY_MSG}
                 ]
                 continue
+            if (not _doc_pago_retry_done and anthropic_tools and i < max_iterations - 1
+                    and _pide_documento_y_pago(output)):
+                _doc_pago_retry_done = True
+                logger.warning(
+                    "run_agent anthropic: session=%s pide documento y forma de pago a la vez — "
+                    "forzando reescritura",
+                    session_id,
+                )
+                call_kwargs["messages"] = call_kwargs["messages"] + [
+                    {"role": "user", "content": _DOC_PAGO_RETRY_MSG}
+                ]
+                continue
             logger.info(
                 "run_agent anthropic: session=%s iter=%s FINAL output_len=%s tools_used=%s "
                 "usage[in=%s out=%s cache_w=%s cache_r=%s]",
@@ -484,6 +529,7 @@ def _run_with_openai_client(
     iterations = 0
     _price_retry_done = False
     _envio_retry_done = False
+    _doc_pago_retry_done = False
     _tool_results_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0}
 
@@ -540,6 +586,15 @@ def _run_with_openai_client(
                     session_id,
                 )
                 messages.append({"role": "user", "content": _ENVIO_RETRY_MSG})
+                continue
+            if (not _doc_pago_retry_done and openai_tools and i < max_iterations - 1
+                    and _pide_documento_y_pago(output)):
+                _doc_pago_retry_done = True
+                logger.warning(
+                    "run_agent: session=%s pide documento y forma de pago a la vez — forzando reescritura",
+                    session_id,
+                )
+                messages.append({"role": "user", "content": _DOC_PAGO_RETRY_MSG})
                 continue
             logger.info(
                 "run_agent: session=%s iter=%s FINAL output_len=%s tools_used=%s",

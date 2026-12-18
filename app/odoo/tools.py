@@ -1566,7 +1566,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         except Exception as e:
             logger.warning("_estado_datos_facturacion: %s", e)
             return True, ""
-        if not res or not res.get("ok"):
+        if not isinstance(res, dict) or not res.get("ok"):
             return True, ""
         if res.get("completo"):
             return True, ""
@@ -4018,6 +4018,19 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         if not order_id:
             return (
                 f"❌ Cotización no encontrada o no pertenece al cliente actual — "                f"NO se confirmó nada. Verifica el ORDER_ID (usa el numérico de "                f"crear_cotizacion/agregar_linea_cotizacion, no los dígitos del nombre)."
+            )
+        # Sin NIT/cédula no se confirma (caso Daniel Puentes, canal 6354, S72579, 2026-12-17: contra
+        # entrega confirmado sin cédula; el guard solo existía en el link de pago). Correo y teléfono NO
+        # bloquean (decisión del usuario): un cliente con usuario oculto (BSUID) puede no tener teléfono.
+        _completo, _faltan = _estado_datos_facturacion()
+        _faltan_conf = [f for f in (_faltan or "").split(", ") if f == "NIT/cédula"]
+        if not _completo and _faltan_conf:
+            return (
+                f"⚠️ NO se confirmó el pedido — faltan datos de facturación del cliente: "
+                f"{', '.join(_faltan_conf)}. La cotización y su domicilio siguen guardados. Pídele SOLO "
+                f"eso en un mensaje corto (explícale que es para su factura), y cuando responda llama "
+                f"completar_datos_facturacion y vuelve a llamar confirmar_orden. Si el cliente se niega "
+                f"a darlos, usa escalar_a_asesor con motivo 'Cliente no quiere dar datos de facturación'."
             )
         try:
             odoo.execute_kw("sale.order", "action_confirm", [[order_id]])

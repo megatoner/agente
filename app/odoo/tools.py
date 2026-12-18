@@ -350,6 +350,10 @@ def _aclarar_230(texto):
 _RE_SOBRE_PEDIDO = re.compile(
     r'\b(papel(?:es)?|resmas?|etiquetas?|stickers?|ribbons?|cintas?|cabezal(?:es)?|plotters?|impresoras?)\b',
     re.IGNORECASE)
+# Motivo de escalar que habla de un producto que falta: se revisa antes «Lo que no manejamos» (Odoo).
+_RE_MOTIVO_PRODUCTO = re.compile(
+    r'no\s+(?:est[aá]|aparece|lo\s+tenemos|se\s+encontr|encontr)|cat[aá]logo|no\s+(?:lo\s+)?manej|recarg',
+    re.IGNORECASE)
 # Con estas palabras el producto DEBE ser eso: «ribbon 110mm x 300m» ofrecía tintas Epson 664 por los números.
 _RE_SOLO_ESO = (
     (re.compile(r'\b(papel|resma)', re.IGNORECASE), re.compile(r'papel|resma', re.IGNORECASE)),
@@ -5162,6 +5166,15 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
         pedido (nº de cotización y total si hay) y qué pidió textualmente. Un resumen como
         "el cliente solicita atención de un asesor" no le sirve de nada a quien recibe el caso.
         """
+        if ch_id and _RE_MOTIVO_PRODUCTO.search(motivo or ""):
+            # Lo que no manejamos no se escala (bots sin tareas al asesor, o si MIA escala en vez de dejar tarea).
+            try:
+                _nm = odoo.execute_kw("discuss.channel", "jwb_no_manejamos", [[ch_id], motivo])
+            except Exception as _e:
+                logger.warning("escalar_a_asesor: no se pudo consultar lo que no manejamos canal=%s: %s", ch_id, _e)
+                _nm = None
+            if isinstance(_nm, dict) and _nm.get("ok"):
+                return _respuesta_no_manejamos(_nm)
         if ch_id:
             _esc_at = datetime.now(timezone.utc).isoformat()
             _merge_bot_context({"v3_escalate": True, "v3_escalate_motivo": motivo, "v3_escalate_at": _esc_at})
@@ -5190,6 +5203,20 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
                 logger.warning("escalar_a_asesor: no pudo postear nota canal=%s: %s", ch_id, _e)
         return "ESCALADO_OK: asesor humano tomara el control. No respondas mas mensajes."
 
+    def _respuesta_no_manejamos(res):
+        """Lo pidió algo de «Lo que no manejamos» (Odoo › WhatsApp Bot › Configuración): no hay tarea ni asesor.
+        Caso Grand Prix Mensajero (canal 6347, 2026-12-17): limpiador para celulares prometido a un asesor."""
+        _resp = (res.get("respuesta") or "").strip()
+        return (
+            f"🚫 NO se pasó al asesor: eso NO lo manejamos (grupo «{res.get('grupo') or ''}»). Díselo al cliente "
+            "con amabilidad y en pocas palabras"
+            + (f", con esta idea: «{_resp}»" if _resp else "")
+            + ". De ESO no digas que un asesor lo revisa ni que lo consultas con proveedores, y no lo escales. Si en "
+              "el mismo pedido venía otro producto que SÍ es de nuestra línea (tóner, tinta, cartucho, impresora, "
+              "papel o repuesto) y tampoco lo encontraste, vuelve a llamar la herramienta SOLO con ese otro producto "
+              "en el motivo. Si no, ofrécele ayuda con tóner, tinta o cartuchos para su impresora."
+        )
+
     @tool
     def registrar_solicitud_asesor(categoria: str, motivo: str, detalle: str = "") -> str:
         """Deja una TAREA a un asesor y TÚ SIGUES atendiendo (no pausa ni transfiere el chat).
@@ -5215,6 +5242,8 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
             res = None
         if not res or not res.get("ok"):
             return "❌ No se pudo registrar la tarea: usa escalar_a_asesor con el mismo motivo."
+        if res.get("no_manejamos"):
+            return _respuesta_no_manejamos(res)
         return (
             ("✅ Tarea registrada para el asesor." if res.get("creada") else
              "ℹ️ Esa misma tarea ya estaba registrada y sigue pendiente.")

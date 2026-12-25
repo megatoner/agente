@@ -163,6 +163,34 @@ _DOC_PAGO_RETRY_MSG = (
     "No vuelvas a llamar herramientas: solo reescribe el texto."
 )
 
+# Guard: un mismo mensaje pregunta la entrega Y la forma de pago. Caso Claudia (canal 4403, 2026-12-24):
+# contestó solo el pago y MIA le sumó un domicilio que no quería. Medido: 118 mensajes así en 30 días. El
+# guard de arriba solo cubría documento + pago. Orden: primero la entrega, el pago en el mensaje siguiente.
+_PREGUNTAS_RE = re.compile(r'¿[^¿?]*\?|\b(?:cu[eé]ntame|dime|conf[ií]rmame)\b[^\n¿?]*', re.IGNORECASE)
+_PREGUNTA_ENTREGA_RE = re.compile(
+    r'domicilio[^¿?]{0,90}recog|recog[^¿?]{0,90}domicilio|'
+    r'\bte\s+(lo|la|los|las)\s+(enviamos|entregamos|llevamos|env[ií]o)\s+(a|al|en|ah[ií])\b|'
+    r'direcci[oó]n\s+(est[aá]\s+bien|es\s+correcta)|es\s+correcta\s+(la|esa|tu)\s+direcci', re.IGNORECASE)
+_PAGO_EN_PREGUNTA_RE = re.compile(
+    _PREGUNTA_PAGO_RE.pattern + r'|\bpagas\b[^¿?]{0,60}(contra\s*entrega|transferencia|vez\s+pasada)',
+    re.IGNORECASE)
+
+
+def _pregunta_entrega_y_pago(output: str) -> bool:
+    """True si el texto pregunta la entrega y, en el mismo mensaje, cómo paga."""
+    preguntas = _PREGUNTAS_RE.findall(output or "")
+    return (any(_PREGUNTA_ENTREGA_RE.search(p) for p in preguntas)
+            and any(_PAGO_EN_PREGUNTA_RE.search(p) for p in preguntas))
+
+
+_ENTREGA_PAGO_RETRY_MSG = (
+    "[SISTEMA] Tu respuesta pregunta la entrega y la forma de pago en el MISMO mensaje. El cliente "
+    "contesta solo una y la otra queda supuesta. Reescribe la respuesta conservando todo lo demás "
+    "(resumen, total, lo que él preguntó), pero termina con UNA sola pregunta: la de la entrega. Quita "
+    "la pregunta del pago y sus opciones; se pregunta en el mensaje siguiente. No vuelvas a llamar "
+    "herramientas: solo reescribe el texto."
+)
+
 DEFAULT_SYSTEM_PROMPT = """Eres un agente experto en Odoo ERP. Tu trabajo es ayudar al usuario a gestionar el sistema Odoo usando las herramientas disponibles.
 
 REGLAS:
@@ -318,6 +346,7 @@ def _run_with_anthropic_client(
     _price_retry_done = False
     _envio_retry_done = False
     _doc_pago_retry_done = False
+    _entrega_pago_retry_done = False
     _tool_results_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0}
 
@@ -432,6 +461,17 @@ def _run_with_anthropic_client(
                     {"role": "user", "content": _DOC_PAGO_RETRY_MSG}
                 ]
                 continue
+            if (not _entrega_pago_retry_done and anthropic_tools and i < max_iterations - 1
+                    and _pregunta_entrega_y_pago(output)):
+                _entrega_pago_retry_done = True
+                logger.warning(
+                    "run_agent anthropic: session=%s pregunta entrega y pago a la vez — forzando reescritura",
+                    session_id,
+                )
+                call_kwargs["messages"] = call_kwargs["messages"] + [
+                    {"role": "user", "content": _ENTREGA_PAGO_RETRY_MSG}
+                ]
+                continue
             logger.info(
                 "run_agent anthropic: session=%s iter=%s FINAL output_len=%s tools_used=%s "
                 "usage[in=%s out=%s cache_w=%s cache_r=%s]",
@@ -530,6 +570,7 @@ def _run_with_openai_client(
     _price_retry_done = False
     _envio_retry_done = False
     _doc_pago_retry_done = False
+    _entrega_pago_retry_done = False
     _tool_results_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0}
 
@@ -595,6 +636,15 @@ def _run_with_openai_client(
                     session_id,
                 )
                 messages.append({"role": "user", "content": _DOC_PAGO_RETRY_MSG})
+                continue
+            if (not _entrega_pago_retry_done and openai_tools and i < max_iterations - 1
+                    and _pregunta_entrega_y_pago(output)):
+                _entrega_pago_retry_done = True
+                logger.warning(
+                    "run_agent: session=%s pregunta entrega y pago a la vez — forzando reescritura",
+                    session_id,
+                )
+                messages.append({"role": "user", "content": _ENTREGA_PAGO_RETRY_MSG})
                 continue
             logger.info(
                 "run_agent: session=%s iter=%s FINAL output_len=%s tools_used=%s",
@@ -911,7 +961,8 @@ def run_agent(
             "\n\n[LO QUE LE FALTA A ESTE PEDIDO]\n"
             f"{_pendiente}\n"
             "Esto es un hilo ABIERTO, independiente de lo que el cliente acabe de "
-            "preguntar. Responde primero lo que preguntó y RETOMA lo pendiente en "
+            "preguntar. Responde primero lo que preguntó y RETOMA el PRIMER pendiente "
+            "(una sola pregunta; la entrega va antes que el pago) en "
             "el MISMO mensaje — no lo dejes para después ni esperes a que él lo "
             "mencione. Un cliente que pregunta por el pago no está diciendo que el "
             "envío ya esté resuelto.\n"

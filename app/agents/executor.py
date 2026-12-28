@@ -347,6 +347,7 @@ def _run_with_anthropic_client(
     _envio_retry_done = False
     _doc_pago_retry_done = False
     _entrega_pago_retry_done = False
+    _corte_retry_done = False
     _tool_results_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0}
 
@@ -361,7 +362,9 @@ def _run_with_anthropic_client(
 
     call_kwargs = {
         "model": model_name,
-        "max_tokens": min(max_tokens or 1024, 1024),  # respuestas WhatsApp raramente > 500 tokens
+        # Tope por llamada: incluye lo que el modelo razona, no solo el mensaje. Con 1024
+        # se cortaba antes de escribir y la respuesta salía vacía (canal 2474, 2026-12-28).
+        "max_tokens": min(max_tokens or 4096, 4096),
         "messages": msg_list,
     }
     # Prompt caching con TTL de 1 hora: los mensajes de WhatsApp llegan con gaps
@@ -403,7 +406,20 @@ def _run_with_anthropic_client(
             # Bitácora local ANTES de seguir — sobrevive aunque el proceso
             # muera más adelante en este mismo turno (ver docstring de
             # usage_log.py). Registra esta llamada puntual, no el acumulado.
-            log_usage(session_id, model_name, iterations, _in, _out, _cw, _cr)
+            log_usage(session_id, model_name, iterations, _in, _out, _cw, _cr,
+                      stop_reason=response.stop_reason)
+
+        # Cortada por el tope sin una sola palabra: repetir la llamada (1 vez)
+        # antes de que el silencio termine en un asesor.
+        if (response.stop_reason == "max_tokens" and not _corte_retry_done and i < max_iterations - 1
+                and not any(getattr(b, "type", "") == "text" and (b.text or "").strip()
+                            for b in response.content)):
+            _corte_retry_done = True
+            logger.warning(
+                "run_agent anthropic: session=%s respuesta vacía por tope de tokens — reintentando",
+                session_id,
+            )
+            continue
 
         # Agregar respuesta del asistente al historial
         call_kwargs["messages"] = call_kwargs["messages"] + [

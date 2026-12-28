@@ -34,7 +34,7 @@ _lock = threading.Lock()
 
 
 def log_usage(session_id, model, iteration, input_tokens, output_tokens,
-              cache_write_tokens, cache_read_tokens):
+              cache_write_tokens, cache_read_tokens, stop_reason=None):
     """Escribe una línea JSONL con el uso de UNA llamada a la API (no el
     acumulado del turno completo — cada iteración del loop de tools se
     registra por separado, así una caída a mitad de un turno multi-paso
@@ -56,6 +56,7 @@ def log_usage(session_id, model, iteration, input_tokens, output_tokens,
             "output_tokens": output_tokens,
             "cache_write_tokens": cache_write_tokens,
             "cache_read_tokens": cache_read_tokens,
+            "stop_reason": stop_reason,
         }, ensure_ascii=False)
         with _lock:
             with open(path, "a", encoding="utf-8") as f:

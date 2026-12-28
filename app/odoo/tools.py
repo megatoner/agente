@@ -554,7 +554,7 @@ def create_odoo_tools(odoo_context: Optional[Dict[str, Any]] = None):
     # agotadas en su almacén porque existían en el de Usuario Final; un asesor
     # tuvo que apagar el bot.
     _wh_ctx = {"warehouse_id": _warehouse_id} if _warehouse_id else {}
-    if not _warehouse_id:
+    if not _warehouse_id and odoo_context:  # sin contexto = salud/listado, no hay conversación
         # Sin almacén, qty_available suma TODOS: el bot puede ofrecer lo que su
         # bodega no tiene. Es config faltante, no un modo de operación — se avisa
         # en vez de fallar callado, que fue lo que dejó pasar el caso MEGATINTAS
